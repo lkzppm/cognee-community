@@ -1594,6 +1594,106 @@ class FalkorDBAdapter(VectorDBInterface, GraphDBInterface):
 
         return nodes, edges
 
+    async def get_neighborhood(
+        self,
+        node_ids: List[str],
+        depth: int = 1,
+        edge_types: Optional[List[str]] = None,
+    ) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Tuple[str, str, str, Dict[str, Any]]]]:
+        """
+        Get the k-hop neighborhood subgraph around a set of seed nodes.
+
+        Returns all nodes and edges within `depth` hops of any seed node,
+        in the same format as get_graph_data().
+
+        Parameters:
+        -----------
+
+            - node_ids (List[str]): Seed node IDs to start the traversal from.
+            - depth (int): Maximum hop distance from any seed node. Values below 1
+              are clamped to 1.
+            - edge_types (Optional[List[str]]): If provided, only paths where every
+              relationship along the way has a type in this list are considered.
+
+        Returns:
+        --------
+
+            A tuple ``(nodes, edges)`` matching the ``get_graph_data()`` shape:
+            ``nodes`` is a list of ``(node_id, properties)`` and ``edges`` is a list
+            of ``(source_id, target_id, relationship_type, properties)``.
+        """
+        if not node_ids:
+            return [], []
+
+        # Clamp to at least 1-hop; also interpolated into Cypher so force int.
+        depth_int = max(1, int(depth))
+
+        # Step 1: collect neighbor IDs reachable within `depth` undirected hops.
+        if edge_types:
+            path_query = f"""
+            MATCH path = (seed)-[*1..{depth_int}]-(neighbor)
+            WHERE seed.id IN $node_ids
+              AND ALL(r IN relationships(path) WHERE TYPE(r) IN $edge_types)
+            RETURN DISTINCT neighbor.id AS nid
+            """
+            path_params: Dict[str, Any] = {"node_ids": node_ids, "edge_types": edge_types}
+        else:
+            path_query = f"""
+            MATCH (seed)-[*1..{depth_int}]-(neighbor)
+            WHERE seed.id IN $node_ids
+            RETURN DISTINCT neighbor.id AS nid
+            """
+            path_params = {"node_ids": node_ids}
+
+        path_result = await self.query(path_query, path_params)
+        neighbor_ids = [
+            str(row[0]) for row in (path_result.result_set or []) if row[0] is not None
+        ]
+
+        all_ids = list(set(node_ids) | set(neighbor_ids))
+        if not all_ids:
+            return [], []
+
+        # Step 2 & 3: fetch node properties and edges between collected nodes in
+        # parallel (mirrors the pattern in get_filtered_graph_data).
+        nodes_query = """
+        MATCH (n)
+        WHERE n.id IN $ids
+        RETURN n.id AS id, properties(n) AS properties
+        """
+        edges_query = """
+        MATCH (n)-[r]->(m)
+        WHERE n.id IN $ids AND m.id IN $ids
+        RETURN n.id AS source, m.id AS target, TYPE(r) AS type, properties(r) AS properties
+        """
+
+        nodes_result, edges_result = await asyncio.gather(
+            self.query(nodes_query, {"ids": all_ids}),
+            self.query(edges_query, {"ids": all_ids}),
+        )
+
+        nodes: List[Tuple[str, Dict[str, Any]]] = []
+        for row in nodes_result.result_set or []:
+            node_id_value = str(row[0])
+            node_properties = row[1] if isinstance(row[1], dict) else {}
+            nodes.append((node_id_value, node_properties))
+
+        edges: List[Tuple[str, str, str, Dict[str, Any]]] = []
+        for row in edges_result.result_set or []:
+            source_id = str(row[0])
+            target_id = str(row[1])
+            rel_type = str(row[2])
+            properties = row[3] if isinstance(row[3], dict) else {}
+
+            # Keep compatibility with adapters that prefer explicit source/target
+            # from edge properties when present (matches get_filtered_graph_data).
+            source_id = str(properties.get("source_node_id", source_id))
+            target_id = str(properties.get("target_node_id", target_id))
+
+            edges.append((source_id, target_id, rel_type, properties))
+
+        return nodes, edges
+
     async def prune(self) -> None:
         """
         Prune the graph by deleting the entire graph structure.
